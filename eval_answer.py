@@ -70,6 +70,7 @@ class Row:
     fabricated: list[str] = field(default_factory=list)
     grounded: list[str] = field(default_factory=list)
     missing: list[list[str]] = field(default_factory=list)
+    route: str = ""                 # 라우팅 사용 시 어느 경로로 답했는지
 
 
 def run_once(pipeline: RagPipeline, items: list[dict], gold: dict) -> list[Row]:
@@ -103,6 +104,7 @@ def run_once(pipeline: RagPipeline, items: list[dict], gold: dict) -> list[Row]:
 
         rows.append(
             Row(
+                route=getattr(result, "route", ""),
                 qid=qid,
                 category=item.get("category", "-"),
                 question=item["question"],
@@ -203,6 +205,23 @@ def detailed_report(rows: list[Row], model: str, k: int, show: bool) -> dict:
          "<- 정답 + 거절성공. 한 숫자로 보는 성적")
 
     print(f"\n  문항당 평균 시간  {sum(r.elapsed for r in rows) / len(rows):.1f}초")
+
+    if any(r.route for r in rows):
+        print()
+        print("  [라우팅] 경로별 결과")
+        print(f"  {'-' * 64}")
+        names = {
+            "primary": "기본 모델이 답함",
+            "escalated": "큰 모델로 승격 (답 채택)",
+            "escalation-rejected": "승격했으나 기각 (거절 유지)",
+        }
+        for key, label in names.items():
+            grp = [r for r in rows if r.route == key]
+            if not grp:
+                continue
+            print(f"  {label:<26} {len(grp):>2}건  통과 "
+                  f"{pct(sum(r.ok for r in grp) / len(grp))}")
+            print(f"      {', '.join(r.qid for r in grp)}")
 
     # ── 유형별 ────────────────────────────────────────────────────
     print()
@@ -361,6 +380,12 @@ def main() -> None:
     # .env 를 고치지 않아야 비교 작업이 번거롭지 않다.
     parser.add_argument("--model", default=None,
                         help="LLM 모델 이름 (.env 의 OLLAMA_MODEL 보다 우선)")
+    # 7단계 두 모델 라우팅. 기본 모델로 먼저 답하고, 판단·비교형 질문에서
+    # 거절했을 때만 큰 모델로 승격한다. 자세한 설계는 router.py 참고.
+    parser.add_argument("--route", action="store_true",
+                        help="두 모델 라우팅 사용 (router.py)")
+    parser.add_argument("--primary", default="qwen2.5:3b", help="라우팅 기본 모델")
+    parser.add_argument("--escalate-to", default="llama3.1:8b", help="라우팅 승격 모델")
     args = parser.parse_args()
 
     seed = None if args.seed is not None and args.seed < 0 else args.seed
@@ -370,9 +395,17 @@ def main() -> None:
     if args.limit:
         items = items[: args.limit]
 
-    pipeline = RagPipeline(k=args.k, temperature=args.temperature, seed=seed,
-                           model=args.model)
-    print(f"[LLM] {type(pipeline.llm).__name__} / 모델 {pipeline.llm.model}")
+    if args.route:
+        from router import RoutedPipeline
+        pipeline = RoutedPipeline(
+            primary_model=args.primary, escalation_model=args.escalate_to,
+            k=args.k, temperature=args.temperature, seed=seed,
+        )
+        print(f"[LLM] 라우팅 / {pipeline.route_label}")
+    else:
+        pipeline = RagPipeline(k=args.k, temperature=args.temperature, seed=seed,
+                               model=args.model)
+        print(f"[LLM] {type(pipeline.llm).__name__} / 모델 {pipeline.llm.model}")
     print(f"[설정] k={args.k}  temperature={args.temperature}  "
           f"seed={seed if seed is not None else '고정 안 함'}")
     print(f"[평가셋] {args.golden}")
@@ -388,7 +421,8 @@ def main() -> None:
         "ran_at": datetime.now().isoformat(timespec="seconds"),
         "label": args.label,
         "provider": type(pipeline.llm).__name__,
-        "model": pipeline.llm.model,
+        "model": getattr(pipeline, "route_label", None) or pipeline.llm.model,
+        "routed": bool(args.route),
         "k": args.k,
         "temperature": args.temperature,
         "seed": seed,
@@ -410,7 +444,7 @@ def main() -> None:
                     "id": r.qid, "category": r.category, "answerable": r.answerable,
                     "verdict": r.verdict, "ok": r.ok, "retrieval_ok": r.retrieval_ok,
                     "refused": r.refused, "canonical": r.canonical,
-                    "fabricated": r.fabricated,
+                    "fabricated": r.fabricated, "route": r.route,
                     "elapsed_sec": round(r.elapsed, 2), "answer": r.answer,
                 }
                 for r in runs[0]

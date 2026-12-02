@@ -13,6 +13,7 @@ provider 선택은 .env 의 LLM_PROVIDER 값으로 한다 (ollama | claude). 기
 """
 
 import os
+import time
 from abc import ABC, abstractmethod
 
 from dotenv import load_dotenv
@@ -56,7 +57,26 @@ class OllamaClient(LLMClient):
         self.temperature = temperature
         self.seed = seed
 
+    # 일시적 실패를 한 번 다시 시도한다.
+    # 두 모델을 번갈아 쓰면(7단계 라우팅) GPU 가 모델을 올리고 내리는 과정에서
+    # "model runner has unexpectedly stopped" / ROCm launch failure 가 간헐적으로
+    # 났다. 바로 다시 호출하면 대개 성공한다. 재시도가 없으면 40문항 평가가
+    # 1번 문항에서 죽어서 측정 자체를 못 한다.
+    RETRIES = 2
+    RETRY_WAIT_SEC = 3.0
+
     def chat(self, system: str, prompt: str) -> str:
+        last_error: Exception | None = None
+        for attempt in range(self.RETRIES):
+            try:
+                return self._chat_once(system, prompt)
+            except RuntimeError as e:
+                last_error = e
+                if attempt + 1 < self.RETRIES:
+                    time.sleep(self.RETRY_WAIT_SEC)
+        raise last_error  # type: ignore[misc]
+
+    def _chat_once(self, system: str, prompt: str) -> str:
         try:
             response = self._ollama.chat(
                 model=self.model,
