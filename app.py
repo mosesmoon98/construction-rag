@@ -32,6 +32,7 @@ with st.sidebar:
     st.header("⚙️ 현재 구성")
     st.write(f"**LLM**  ·  `{type(pipeline.llm).__name__}`")
     st.write(f"모델: `{pipeline.llm.model}`")
+    st.write(f"temperature: `{pipeline.llm.temperature}`")
     st.write(f"**임베딩**  ·  `{pipeline.store.embedder.model_name}`")
     st.write(f"**색인된 chunk**: {pipeline.store.collection.count()}개")
     st.write(f"**검색 개수(k)**: {pipeline.k}")
